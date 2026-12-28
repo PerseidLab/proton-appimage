@@ -6,6 +6,73 @@ export APPIMAGE_PATH
 APPIMAGE_DIR="${APPIMAGE_DIR:-$(dirname "$APPIMAGE_PATH")}"
 APPS_DIR="${APPS_DIR:-$HOME/.local/share/applications}"
 
+# --------------------------------------------------
+# Popup notification system
+# --------------------------------------------------
+
+notify_user() {
+    local title="${1:-Proton Launcher}"
+    local message="${2:-Working...}"
+    local duration="${3:-4}"
+
+    # KDE / SteamOS native popup
+    if command -v kdialog >/dev/null 2>&1; then
+        kdialog --title "$title" \
+            --passivepopup "$message" "$duration" \
+            >/dev/null 2>&1 &
+        return 0
+    fi
+
+    # Freedesktop notification fallback
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send \
+            --app-name="Proton Launcher" \
+            --expire-time="$((duration * 1000))" \
+            "$title" "$message" \
+            >/dev/null 2>&1 &
+        return 0
+    fi
+
+    # Tkinter fallback
+    if command -v python3 >/dev/null 2>&1 &&
+       python3 -c "import tkinter" >/dev/null 2>&1; then
+        (
+            python3 - "$title" "$message" "$duration" <<'PY'
+import sys
+import tkinter as tk
+
+title, message, duration = sys.argv[1:4]
+
+try:
+    root = tk.Tk()
+    root.title(title)
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+
+    tk.Label(
+        root,
+        text=message,
+        padx=25,
+        pady=18,
+        font=("Sans", 10)
+    ).pack()
+
+    root.after(int(duration) * 1000, root.destroy)
+    root.mainloop()
+except Exception:
+    pass
+PY
+        ) >/dev/null 2>&1 &
+        return 0
+    fi
+
+    return 1
+}
+
+# --------------------------------------------------
+# Install desktop integration
+# --------------------------------------------------
+
 if [[ "$1" == "--install" ]]; then
     mkdir -p "$APPS_DIR"
     echo "Installing desktop shortcuts and MIME types..."
@@ -87,8 +154,14 @@ EOF
     xdg-mime default run-proton.desktop application/x-cmd
 
     update-desktop-database "$APPS_DIR" 2>/dev/null
+
+    notify_user "Proton Launcher" "Desktop integration installed successfully!"
     echo "Installation complete!"
     exit 0
+
+# --------------------------------------------------
+# Uninstall desktop integration
+# --------------------------------------------------
 
 elif [[ "$1" == "--uninstall" ]]; then
     echo "Removing shortcuts and resetting MIME types..."
@@ -102,9 +175,11 @@ elif [[ "$1" == "--uninstall" ]]; then
         application/x-bat \
         application/x-cmd
     do
-        current_default=$(xdg-mime query default "$mime")
+        current_default=$(xdg-mime query default "$mime" 2>/dev/null)
+
         if [[ "$current_default" == "run-proton.desktop" ]]; then
-            sed -i "/$mime=run-proton.desktop/d" "$HOME/.config/mimeapps.list" 2>/dev/null || true
+            sed -i "/$mime=run-proton.desktop/d" \
+                "$HOME/.config/mimeapps.list" 2>/dev/null || true
         fi
     done
 
@@ -116,16 +191,21 @@ elif [[ "$1" == "--uninstall" ]]; then
           "$APPS_DIR/proton-control.desktop"
 
     update-desktop-database "$APPS_DIR" 2>/dev/null
+
+    notify_user "Proton Launcher" "Desktop integration removed!"
     echo "Uninstallation complete!"
     exit 0
 fi
 
+# --------------------------------------------------
+# GUI launcher
+# --------------------------------------------------
+
 if [ -z "$1" ]; then
     if python3 -c "import tkinter" &>/dev/null; then
-        python3 - << EOF
+        python3 - <<'EOF'
 import os
 import subprocess
-import sys
 import tkinter as tk
 from tkinter import messagebox
 
@@ -133,8 +213,7 @@ appimage = os.getenv("APPIMAGE_PATH")
 
 def execute(args):
     try:
-        cmd = [appimage] + args
-        subprocess.Popen(cmd)
+        subprocess.Popen([appimage] + args)
     except Exception as e:
         messagebox.showerror("Error", f"Failed to execute command:\n{e}")
 
@@ -146,7 +225,11 @@ root.resizable(False, False)
 frame = tk.Frame(root, padx=15, pady=15)
 frame.pack(fill="both", expand=True)
 
-label = tk.Label(frame, text="Proton Runner Options", font=("Helvetica", 11, "bold"))
+label = tk.Label(
+    frame,
+    text="Proton Runner Options",
+    font=("Helvetica", 11, "bold")
+)
 label.pack(pady=(0, 10))
 
 buttons = [
@@ -172,6 +255,10 @@ EOF
     fi
 fi
 
+# --------------------------------------------------
+# Resolve executable path
+# --------------------------------------------------
+
 if [ -f "$1" ]; then
     REAL_PATH=$(readlink -f "$1")
     shift
@@ -179,11 +266,19 @@ if [ -f "$1" ]; then
     echo "Resolved shortcut/link to: $REAL_PATH"
 fi
 
+# --------------------------------------------------
+# Proton configuration
+# --------------------------------------------------
+
 PROTON_PREFIX="${PROTON_PREFIX:-$APPIMAGE_DIR/protonprefix}"
 INTERNAL_PROTON_BASE="${INTERNAL_PROTON_BASE:-$PROTON_PREFIX/opt/Proton}"
 INTERNAL_PROTON_SCRIPT="${INTERNAL_PROTON_SCRIPT:-$INTERNAL_PROTON_BASE/proton}"
 APPIMAGE_MARKER="${APPIMAGE_MARKER:-$PROTON_PREFIX/.appimage_extracted}"
 APPIMAGE_VERSION_FILE="${APPIMAGE_VERSION_FILE:-$PROTON_PREFIX/.appimage_version}"
+
+# --------------------------------------------------
+# AppImage version detection
+# --------------------------------------------------
 
 if command -v sha256sum >/dev/null 2>&1; then
     APPIMAGE_VERSION="$(sha256sum "$APPIMAGE_PATH" 2>/dev/null | awk '{print $1}')"
@@ -193,18 +288,38 @@ else
     APPIMAGE_VERSION=""
 fi
 
-if [ ! -f "$APPIMAGE_PATH" ] || [ ! -f "$APPIMAGE_MARKER" ] || [ ! -f "$APPIMAGE_VERSION_FILE" ] || [ -z "$APPIMAGE_VERSION" ] || [ "$(cat "$APPIMAGE_VERSION_FILE" 2>/dev/null)" != "$APPIMAGE_VERSION" ] || [ ! -f "$INTERNAL_PROTON_SCRIPT" ]; then
+# --------------------------------------------------
+# Extract AppImage when necessary
+# --------------------------------------------------
+
+if [ ! -f "$APPIMAGE_PATH" ] ||
+   [ ! -f "$APPIMAGE_MARKER" ] ||
+   [ ! -f "$APPIMAGE_VERSION_FILE" ] ||
+   [ -z "$APPIMAGE_VERSION" ] ||
+   [ "$(cat "$APPIMAGE_VERSION_FILE" 2>/dev/null)" != "$APPIMAGE_VERSION" ] ||
+   [ ! -f "$INTERNAL_PROTON_SCRIPT" ]; then
+
     echo "AppImage version changed, missing marker, or extracted payload is missing; refreshing extraction..."
+
+    notify_user "Proton Launcher" \
+        "Extracting Proton AppImage. Please wait..." 8
+
     rm -rf "$INTERNAL_PROTON_BASE"
     rm -rf "$PROTON_PREFIX/squashfs-root"
     rm -f "$APPIMAGE_MARKER" "$APPIMAGE_VERSION_FILE"
 
     echo "Extracting AppImage to $PROTON_PREFIX..."
-    mkdir -p "$PROTON_PREFIX"
 
-    cd "$PROTON_PREFIX"
+    mkdir -p "$PROTON_PREFIX" || {
+        notify_user "Proton Launcher" "Failed to create Proton directory!" 6
+        exit 1
+    }
+
+    cd "$PROTON_PREFIX" || exit 1
+
     "$APPIMAGE_PATH" --appimage-extract >/dev/null 2>&1 || {
         echo "Error: Failed to extract AppImage"
+        notify_user "Proton Launcher" "AppImage extraction failed!" 6
         exit 1
     }
 
@@ -215,40 +330,64 @@ if [ ! -f "$APPIMAGE_PATH" ] || [ ! -f "$APPIMAGE_MARKER" ] || [ ! -f "$APPIMAGE
         shopt -u dotglob
     fi
 
+    if [ ! -f "$INTERNAL_PROTON_SCRIPT" ]; then
+        notify_user "Proton Launcher" "Proton extraction is incomplete!" 6
+        echo "Error: Proton script not found after extraction."
+        exit 1
+    fi
+
     if [ -n "$APPIMAGE_VERSION" ]; then
         printf '%s\n' "$APPIMAGE_VERSION" > "$APPIMAGE_VERSION_FILE"
     fi
 
     touch "$APPIMAGE_MARKER"
+
     echo "AppImage extracted successfully!"
+    notify_user "Proton Launcher" "AppImage extraction completed!" 4
+
 else
     echo "AppImage version matches; skipping extraction..."
 fi
 
+# --------------------------------------------------
+# Wine environment
+# --------------------------------------------------
+
 export WINEPREFIX="${WINEPREFIX:-$PROTON_PREFIX/pfx}"
 export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-$PROTON_PREFIX}"
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$PROTON_PREFIX}"
+
 export WINEDLLPATH="${WINEDLLPATH:-$INTERNAL_PROTON_BASE/files/lib64/wine:$INTERNAL_PROTON_BASE/files/lib/wine}"
+
 export PROTON_DISABLE_LSTEAMCLIENT="${PROTON_DISABLE_LSTEAMCLIENT:-1}"
 export PROTON_NO_STEAM="${PROTON_NO_STEAM:-1}"
 export PROTON_USE_WOW64="${PROTON_USE_WOW64:-1}"
+
 export SDL_GAMECONTROLLER_IGNORE_DEVICES="${SDL_GAMECONTROLLER_IGNORE_DEVICES:-0x057e/0x2009,0x057e/0x2006,0x057e/0x2007,0x0e6f/0x0180,0x0e6f/0x0184,0x0e6f/0x0185,0x0e6f/0x0188,0x20d6/0xa711,0x20d6/0xa714}"
+
 export SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD="${SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD:-1}"
 export SDL_GAMECONTROLLER_USE_BUTTON_LABELS="${SDL_GAMECONTROLLER_USE_BUTTON_LABELS:-1}"
+
 mkdir -p "$PROTON_PREFIX/gstreamer-1.0/"
+
 export WINE_GST_REGISTRY_DIR="${WINE_GST_REGISTRY_DIR:-$PROTON_PREFIX/gstreamer-1.0/}"
+
 export PROTON_NO_ESYNC="${PROTON_NO_ESYNC:-0}"
 export WINEESYNC="${WINEESYNC:-1}"
 export PROTON_NO_FSYNC="${PROTON_NO_FSYNC:-0}"
 export WINEFSYNC="${WINEFSYNC:-1}"
 export WINESYNC="${WINESYNC:-1}"
 
+# --------------------------------------------------
+# Steam Linux Runtime detection
+# --------------------------------------------------
+
 SLR_ENTRY=""
 
-#UMU_SLR="$HOME/.local/share/umu/steamrt3/_v2-entry-point"
-#STEAM_SLR="$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_sniper/_v2-entry-point"
-
+# UMU runtime
 UMU_SLR="$HOME/.local/share/umu/steamrt4/_v2-entry-point"
+
+# Steam runtime
 STEAM_SLR="$HOME/.local/share/Steam/steamapps/common/SteamLinuxRuntime_4/_v2-entry-point"
 
 if [ -f "$UMU_SLR" ]; then
@@ -257,26 +396,105 @@ elif [ -f "$STEAM_SLR" ]; then
     SLR_ENTRY="$STEAM_SLR"
 fi
 
+# --------------------------------------------------
+# First-run Wine initialization
+# --------------------------------------------------
+
 if [ ! -f "$PROTON_PREFIX/tracked_files" ]; then
+
     echo "First run or prefix incomplete. Launching Proton..."
+
+    notify_user "Proton Launcher" \
+        "Initializing Wine prefix. Please wait..." 8
+
     if [ -f "$INTERNAL_PROTON_SCRIPT" ]; then
+
         if [ -n "$SLR_ENTRY" ]; then
             "$SLR_ENTRY" -- python3 "$INTERNAL_PROTON_SCRIPT" run winecfg
+            INIT_STATUS=$?
         else
             python3 "$INTERNAL_PROTON_SCRIPT" run winecfg
+            INIT_STATUS=$?
         fi
+
+        if [ "$INIT_STATUS" -ne 0 ]; then
+            echo "Wine initialization failed!"
+            notify_user "Proton Launcher" "Wine initialization failed!" 6
+            exit 1
+        fi
+
+        notify_user "Proton Launcher" "Wine prefix initialized successfully!" 4
+    else
+        echo "Error: Proton script not found!"
+        notify_user "Proton Launcher" "Proton script not found!" 6
+        exit 1
     fi
 fi
 
+# --------------------------------------------------
+# Determine launch notification
+# --------------------------------------------------
+
+get_launch_message() {
+    local target="$1"
+
+    case "$(basename "$target")" in
+        explorer)
+            echo "Launching Wine Explorer..."
+            ;;
+        winecfg)
+            echo "Launching Wine Configuration..."
+            ;;
+        cmd)
+            echo "Launching Wine Command Prompt..."
+            ;;
+        regedit)
+            echo "Launching Wine Registry Editor..."
+            ;;
+        wineboot)
+            echo "Executing Wine Boot Command..."
+            ;;
+        control)
+            echo "Launching Wine Control Panel..."
+            ;;
+        *.exe)
+            echo "Launching Windows application..."
+            ;;
+        *.msi)
+            echo "Installing Windows application..."
+            ;;
+        *)
+            echo "Starting Proton / Wine..."
+            ;;
+    esac
+}
+
 echo "Launching Wine..."
+
+LAUNCH_MESSAGE="$(get_launch_message "${1:-}")"
+
+notify_user "Proton Launcher" "$LAUNCH_MESSAGE" 5
+
+# --------------------------------------------------
+# Launch Proton
+# --------------------------------------------------
+
 if [ -f "$INTERNAL_PROTON_SCRIPT" ]; then
+
     if [ -n "$SLR_ENTRY" ]; then
         echo "Using Steam Linux Runtime: $SLR_ENTRY"
-        exec "$SLR_ENTRY" -- python3 "$INTERNAL_PROTON_SCRIPT" run "$@"
+
+        exec "$SLR_ENTRY" -- \
+            python3 "$INTERNAL_PROTON_SCRIPT" run "$@"
     else
         echo "Steam Linux Runtime not found. Executing Proton directly..."
+
         exec python3 "$INTERNAL_PROTON_SCRIPT" run "$@"
     fi
+
 fi
+
+echo "Error: Proton script not found!"
+notify_user "Proton Launcher" "Unable to launch Wine. Proton script missing!" 6
 
 exit 1
